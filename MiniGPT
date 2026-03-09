@@ -1,0 +1,757 @@
+namespace MiniGptInteractive
+{
+    class Program
+    {
+        // -----------------------------
+        // Model hyperparameters (tiny!)
+        // -----------------------------
+        public const int DModel = 32;        // Hidden size (embedding width)
+        public const int NumHeads = 4;       // Number of attention heads
+        public const int DHead = DModel / NumHeads; // Per-head dimension
+        public const int FFNHidden = DModel * 4;    // FFN hidden size (typical multiple)
+        public const int NumLayers = 2;      // Number of transformer blocks
+        public const int MaxSeqLen = 64;     // Max positions (positional embeddings length)
+        public const int VocabSize = 64;     // Tiny demo vocabulary size
+
+        /// <summary>
+        /// Entry point. Builds tokenizer and model, then lets the user enter text,
+        /// runs a forward pass to show shapes and top-k predictions, and generates
+        /// a short continuation using top-k + temperature sampling.
+        /// </summary>
+        static void Main()
+        {
+            Console.WriteLine("=== Mini GPT (Interactive Educational Demo) ===");
+            Console.WriteLine("Type any text; the model will predict the next token(s).");
+            Console.WriteLine("Because weights are random (untrained), content is illustrative only.\n");
+
+            // Build tokenizer and model
+            var tokenizer = new ToyTokenizer(BuildToyVocab());
+            var rnd = new Random(42);
+            var model = new TinyGpt(rnd, tokenizer);
+
+            // Interactive loop
+            while (true)
+            {
+                Console.Write("Enter text (or just press Enter to quit):\n> ");
+                var prompt = Console.ReadLine();
+                if (string.IsNullOrWhiteSpace(prompt)) break;
+
+                // 1) Tokenize user input into token IDs (adds <BOS>)
+                var tokens = tokenizer.Encode(prompt);
+                Console.WriteLine($"[Step 1] Tokens: {string.Join(" | ", tokens.Select(i => tokenizer.IdToToken[i]))}");
+                Console.WriteLine($"          IDs   : [{string.Join(", ", tokens)}]\n");
+
+                // 2) Forward pass through the tiny GPT to produce logits for each position
+                try
+                {
+                    var (logits, activations) = model.Forward(tokens);
+                    Console.WriteLine("[Step 2] Embeddings → Transformer blocks → Final hidden state");
+                    Console.WriteLine($"          Final hidden shape: [T={activations.Length}, D={activations[0].Length}]");
+
+                    // 3) Convert last position's logits to probabilities and show top-8
+                    var lastLogits = logits[^1];
+                    var probs = Softmax(lastLogits);
+                    Console.WriteLine("\n[Step 3] Next-token probabilities (top-8):");
+                    foreach (var (id, p) in TopK(probs, 8))
+                        Console.WriteLine($"  {tokenizer.IdToToken[id],-12} : {p:F4}");
+
+                    // 4) Generate continuation with user-provided sampling settings
+                    Console.Write("\nHow many new tokens to generate? (default 12): ");
+                    var genStr = Console.ReadLine();
+                    int maxNew = 12;
+                    _ = int.TryParse(genStr, out maxNew);
+                    if (maxNew <= 0) maxNew = 12;
+
+                    Console.Write("Top-k (suggested 5): ");
+                    var kStr = Console.ReadLine();
+                    int topK = 5;
+                    _ = int.TryParse(kStr, out topK);
+                    if (topK <= 0) topK = 5;
+
+                    Console.Write("Temperature (suggested 0.9): ");
+                    var tStr = Console.ReadLine();
+                    float temperature = 0.9f;
+                    _ = float.TryParse(tStr, out temperature);
+                    if (temperature <= 0) temperature = 0.9f;
+
+                    var generated = model.Generate(tokens, maxNewTokens: maxNew, topK: topK, temperature: temperature);
+
+                    Console.WriteLine("\n[Step 4] Generation:");
+                    Console.WriteLine($"  Input    : {prompt}");
+                    Console.WriteLine($"  Output   : {string.Join(" ", generated.Select(id => tokenizer.IdToToken[id]))}\n");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"Error: {ex.Message}\n");
+                }
+            }
+
+            Console.WriteLine("\nBye! (Tip: Explore the code to map each step to GPT components.)");
+        }
+
+        /// <summary>
+        /// Converts raw logits to probabilities using a numerically stable softmax.
+        /// </summary>
+        /// <param name="logits">Unnormalized scores over the vocabulary.</param>
+        /// <returns>Probability distribution over the vocabulary (sums to 1).</returns>
+        static float[] Softmax(float[] logits)
+        {
+            // Subtract max for numerical stability
+            float max = logits.Max();
+            double sum = 0;
+            var exps = new double[logits.Length];
+            for (int i = 0; i < logits.Length; i++)
+            {
+                exps[i] = Math.Exp(logits[i] - max);
+                sum += exps[i];
+            }
+            var probs = new float[logits.Length];
+            for (int i = 0; i < logits.Length; i++)
+                probs[i] = (float)(exps[i] / sum);
+            return probs;
+        }
+
+        /// <summary>
+        /// Returns the top-k (id, probability) pairs from a probability vector.
+        /// </summary>
+        /// <param name="probs">Probability vector (e.g., from softmax).</param>
+        /// <param name="k">Number of top items to return.</param>
+        static IEnumerable<(int id, float p)> TopK(float[] probs, int k)
+        {
+            return probs
+                .Select((p, i) => (id: i, p))
+                .OrderByDescending(x => x.p)
+                .Take(k);
+        }
+
+        /// <summary>
+        /// Builds a tiny toy vocabulary with a few common words and special tokens.
+        /// </summary>
+        /// <returns>Dictionary mapping token string to token id.</returns>
+        static Dictionary<string, int> BuildToyVocab()
+        {
+            // Small, hand-made vocab with common tokens + special tokens
+            string[] words =
+            {
+                "<PAD>","<BOS>","<EOS>","<UNK>",
+                "the","a","on","in","and","is","was","are","of","to",
+                "cat","dog","sat","mat","ran","with","from","it","this","that",
+                "small","big","red","blue","green","fast","slow","at","over",
+                "my","your","their","our","as","by","for","bird","mouse","chased",
+                "under","near","into","out","there","here",".",",","!","?",
+                "he","she","they","we","you","I","today","yesterday","now","then"
+            };
+            var vocab = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < Math.Min(words.Length, VocabSize); i++)
+                vocab[words[i]] = i;
+
+            // Ensure VocabSize consistency (pad extras if fewer words than VocabSize)
+            for (int i = vocab.Count; i < VocabSize; i++)
+                vocab[$"<EXTRA_{i}>"] = i;
+
+            return vocab;
+        }
+    }
+
+    // ------------------------------
+    // Tokenizer (word-level for demo)
+    // ------------------------------
+    class ToyTokenizer
+    {
+        public readonly Dictionary<string, int> TokenToId;
+        public readonly string[] IdToToken;
+
+        /// <summary>
+        /// Initializes the tokenizer with the provided vocabulary.
+        /// </summary>
+        /// <param name="vocab">Map: token string -> token id.</param>
+        public ToyTokenizer(Dictionary<string, int> vocab)
+        {
+            TokenToId = vocab;
+            IdToToken = new string[vocab.Count];
+            foreach (var kv in vocab)
+                IdToToken[kv.Value] = kv.Key;
+        }
+
+        /// <summary>
+        /// Lowercases, splits punctuation, maps tokens to ids, and prepends <BOS>.
+        /// Unknown words are mapped to &lt;UNK&gt;.
+        /// </summary>
+        /// <param name="text">Raw user text.</param>
+        /// <returns>Array of token IDs, starting with &lt;BOS&gt;.</returns>
+        public int[] Encode(string text)
+        {
+            // Very simple word-level tokenization with punctuation split
+            var parts = text.ToLowerInvariant()
+                .Replace(".", " .")
+                .Replace(",", " ,")
+                .Replace("!", " !")
+                .Replace("?", " ?")
+                .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+            var ids = new List<int> { TokenToId["<BOS>"] };
+            foreach (var p in parts)
+                ids.Add(TokenToId.TryGetValue(p, out var id) ? id : TokenToId["<UNK>"]);
+            return ids.ToArray();
+        }
+    }
+
+    // ------------------------------------
+    // Tiny GPT model (forward + generation)
+    // ------------------------------------
+    class TinyGpt
+    {
+        readonly int dModel, numHeads, dHead, ffnHidden, numLayers, maxSeqLen, vocabSize;
+        readonly float[][] tokenEmb;      // [V, D] token embeddings
+        readonly float[][] posEmb;        // [MaxSeqLen, D] positional embeddings
+        readonly TransformerBlock[] blocks;
+        // For simplicity, we tie the output projection to embeddings (W_out = W_emb^T)
+        readonly float[][] tiedOutputProj;
+        readonly ToyTokenizer tokenizer;
+        readonly Random rnd;
+
+        /// <summary>
+        /// Constructs a tiny GPT-like model with random (untrained) weights.
+        /// </summary>
+        public TinyGpt(Random rnd, ToyTokenizer tokenizer,
+                       int dModel = Program.DModel, int numHeads = Program.NumHeads,
+                       int ffnHidden = Program.FFNHidden, int numLayers = Program.NumLayers,
+                       int maxSeqLen = Program.MaxSeqLen, int vocabSize = Program.VocabSize)
+        {
+            this.rnd = rnd;
+            this.tokenizer = tokenizer;
+            this.dModel = dModel; this.numHeads = numHeads; this.dHead = dModel / numHeads;
+            this.ffnHidden = ffnHidden; this.numLayers = numLayers;
+            this.maxSeqLen = maxSeqLen; this.vocabSize = vocabSize;
+
+            // Randomly initialize token + positional embeddings
+            tokenEmb = RandMatrix(vocabSize, dModel, rnd, scale: 0.02f);
+            posEmb = RandMatrix(maxSeqLen, dModel, rnd, scale: 0.02f);
+
+            // Build transformer blocks
+            blocks = new TransformerBlock[numLayers];
+            for (int i = 0; i < numLayers; i++)
+                blocks[i] = new TransformerBlock(dModel, numHeads, ffnHidden, rnd);
+
+            // Weight tying: output projection uses tokenEmb (read-only usage)
+            tiedOutputProj = tokenEmb;
+        }
+
+        /// <summary>
+        /// Full forward pass: embeds tokens, applies transformer blocks,
+        /// and returns logits (per position) plus the final hidden states.
+        /// </summary>
+        /// <param name="tokenIds">Input sequence of token IDs.</param>
+        /// <returns>Tuple (logits[T][V], activations[T][D])</returns>
+        public (float[][] logits, float[][] activations) Forward(int[] tokenIds)
+        {
+            int T = tokenIds.Length;
+            if (T > maxSeqLen) throw new Exception($"Sequence too long (max {maxSeqLen}).");
+
+            // [A] Token + Positional embeddings  → shape [T, D]
+            var x = new float[T][];
+            for (int t = 0; t < T; t++)
+            {
+                var v = new float[dModel];
+                AddInPlace(v, tokenEmb[tokenIds[t]]); // token embedding
+                AddInPlace(v, posEmb[t]);             // position embedding
+                x[t] = v;
+            }
+            Console.WriteLine($"  • Embeddings shape: [{T}, {dModel}]");
+
+            // [B] Pass through each Transformer block (Pre-LN)
+            for (int layer = 0; layer < numLayers; layer++)
+            {
+                x = blocks[layer].Forward(x);
+                Console.WriteLine($"  • After Block {layer + 1}: [{T}, {dModel}]");
+            }
+
+            // [C] Output projection to logits over vocab via weight tying
+            var logits = new float[T][];
+            for (int t = 0; t < T; t++)
+            {
+                var row = new float[vocabSize];
+                for (int v = 0; v < vocabSize; v++)
+                    row[v] = Dot(x[t], tiedOutputProj[v]);
+                logits[t] = row;
+            }
+
+            return (logits, x);
+        }
+
+        /// <summary>
+        /// Generates up to maxNewTokens using top-k + temperature sampling.
+        /// (No KV cache; this re-runs Forward() each step for clarity.)
+        /// </summary>
+        /// <param name="context">Initial token IDs (e.g., from tokenizer).</param>
+        /// <param name="maxNewTokens">Maximum new tokens to append.</param>
+        /// <param name="topK">Keep top-K candidates before sampling.</param>
+        /// <param name="temperature">Softmax temperature (higher = more random).</param>
+        /// <returns>Full sequence of token IDs, including the context.</returns>
+        public int[] Generate(int[] context, int maxNewTokens = 20, int topK = 5, float temperature = 1.0f)
+        {
+            var seq = context.ToList();
+            for (int step = 0; step < maxNewTokens; step++)
+            {
+                // Run forward on the entire current sequence
+                var (logits, _) = Forward(seq.ToArray());
+                var last = logits[^1]; // last position logits
+
+                // Temperature scaling
+                if (temperature != 1.0f)
+                    for (int i = 0; i < last.Length; i++) last[i] /= temperature;
+
+                // Top-k filter: keep only k highest logits
+                var indices = Enumerable.Range(0, last.Length).ToArray();
+                Array.Sort(indices, (a, b) => last[b].CompareTo(last[a]));
+                var keep = indices.Take(topK).ToArray();
+                var filtered = new float[last.Length];
+                for (int i = 0; i < filtered.Length; i++) filtered[i] = float.NegativeInfinity;
+                foreach (var k in keep) filtered[k] = last[k];
+
+                // Sample from the filtered distribution
+                var probs = ProgramSoftmax(filtered);
+                int nextId = Sample(probs, rnd);
+                seq.Add(nextId);
+
+                // Optional early stop if <EOS>
+                if (tokenizer.IdToToken[nextId] == "<EOS>") break;
+            }
+            return seq.ToArray();
+        }
+
+        /// <summary>
+        /// Softmax used locally inside Generate() after top-k filtering.
+        /// </summary>
+        static float[] ProgramSoftmax(float[] logits)
+        {
+            float max = logits.Max();
+            double sum = 0;
+            var exps = new double[logits.Length];
+            for (int i = 0; i < logits.Length; i++)
+            {
+                exps[i] = Math.Exp(logits[i] - max);
+                sum += exps[i];
+            }
+            var probs = new float[logits.Length];
+            for (int i = 0; i < logits.Length; i++)
+                probs[i] = (float)(exps[i] / sum);
+            return probs;
+        }
+
+        /// <summary>
+        /// Samples an index from a probability distribution (categorical).
+        /// </summary>
+        /// <param name="probs">Probabilities summing to ~1.</param>
+        /// <param name="rnd">Random source.</param>
+        /// <returns>Chosen index.</returns>
+        static int Sample(float[] probs, Random rnd)
+        {
+            double r = rnd.NextDouble();
+            double cum = 0;
+            for (int i = 0; i < probs.Length; i++)
+            {
+                cum += probs[i];
+                if (r <= cum) return i;
+            }
+            return probs.Length - 1; // fallback
+        }
+
+        /// <summary>
+        /// Adds src vector into dst vector element-wise (in-place).
+        /// </summary>
+        static void AddInPlace(float[] dst, float[] src)
+        {
+            for (int i = 0; i < dst.Length; i++) dst[i] += src[i];
+        }
+
+        /// <summary>
+        /// Creates a matrix with values drawn uniformly from [-scale, +scale].
+        /// </summary>
+        static float[][] RandMatrix(int rows, int cols, Random rnd, float scale = 0.02f)
+        {
+            var m = new float[rows][];
+            for (int r = 0; r < rows; r++)
+            {
+                m[r] = new float[cols];
+                for (int c = 0; c < cols; c++)
+                    m[r][c] = (float)(rnd.NextDouble() * 2 - 1) * scale;
+            }
+            return m;
+        }
+
+        /// <summary>
+        /// Dot product between two equal-length vectors.
+        /// </summary>
+        static float Dot(float[] a, float[] b)
+        {
+            float s = 0;
+            for (int i = 0; i < a.Length; i++) s += a[i] * b[i];
+            return s;
+        }
+    }
+
+    // --------------------------------------
+    // Transformer block: LN → MHA (+resid) → LN → FFN (+resid)
+    // --------------------------------------
+    class TransformerBlock
+    {
+        readonly int dModel, numHeads, dHead, ffnHidden;
+        readonly LayerNorm ln1, ln2;
+        readonly MultiHeadSelfAttention mha;
+        readonly FeedForward ffn;
+
+        /// <summary>
+        /// Creates a transformer block with Pre-LN, MHA, FFN.
+        /// </summary>
+        public TransformerBlock(int dModel, int numHeads, int ffnHidden, Random rnd)
+        {
+            this.dModel = dModel; this.numHeads = numHeads; this.dHead = dModel / numHeads;
+            this.ffnHidden = ffnHidden;
+
+            ln1 = new LayerNorm(dModel);
+            ln2 = new LayerNorm(dModel);
+            mha = new MultiHeadSelfAttention(dModel, numHeads, rnd);
+            ffn = new FeedForward(dModel, ffnHidden, rnd);
+        }
+
+        /// <summary>
+        /// Forward through the block: y = x + MHA(LN(x)); z = y + FFN(LN(y)).
+        /// </summary>
+        /// <param name="x">Sequence of hidden states [T][D].</param>
+        /// <returns>Transformed sequence [T][D].</returns>
+        public float[][] Forward(float[][] x)
+        {
+            // Pre-LN GPT: y = x + MHA(LN(x))
+            var y = Add(x, mha.Forward(ln1.Forward(x)));
+            // z = y + FFN(LN(y))
+            var z = Add(y, ffn.Forward(ln2.Forward(y)));
+            return z;
+        }
+
+        /// <summary>
+        /// Adds two [T][D] tensors element-wise.
+        /// </summary>
+        static float[][] Add(float[][] a, float[][] b)
+        {
+            int T = a.Length; int D = a[0].Length;
+            var r = new float[T][];
+            for (int t = 0; t < T; t++)
+            {
+                r[t] = new float[D];
+                for (int i = 0; i < D; i++) r[t][i] = a[t][i] + b[t][i];
+            }
+            return r;
+        }
+    }
+
+    // -----------------------
+    // Layer Normalization
+    // -----------------------
+    class LayerNorm
+    {
+        readonly int d;
+        readonly float[] gamma, beta;
+        const float eps = 1e-5f;
+
+        /// <summary>
+        /// Initializes a LayerNorm layer with learnable gamma and beta (here fixed for demo).
+        /// </summary>
+        public LayerNorm(int d)
+        {
+            this.d = d;
+            gamma = Enumerable.Repeat(1f, d).ToArray(); // scale
+            beta = new float[d];                        // shift (zeros)
+        }
+
+        /// <summary>
+        /// Applies LayerNorm across the feature dimension for each time step.
+        /// </summary>
+        /// <param name="x">Input sequence [T][D].</param>
+        /// <returns>Normalized sequence [T][D].</returns>
+        public float[][] Forward(float[][] x)
+        {
+            int T = x.Length;
+            var y = new float[T][];
+            for (int t = 0; t < T; t++)
+            {
+                y[t] = new float[d];
+                // mean
+                float mean = 0f; for (int i = 0; i < d; i++) mean += x[t][i]; mean /= d;
+                // variance
+                float var = 0f;
+                for (int i = 0; i < d; i++) { float u = x[t][i] - mean; var += u * u; }
+                var /= d;
+
+                // normalize, then scale + shift
+                for (int i = 0; i < d; i++)
+                {
+                    float norm = (x[t][i] - mean) / (float)Math.Sqrt(var + eps);
+                    y[t][i] = gamma[i] * norm + beta[i];
+                }
+            }
+            return y;
+        }
+    }
+
+    // ---------------------------------
+    // Multi-Head Self-Attention (causal)
+    // ---------------------------------
+    class MultiHeadSelfAttention
+    {
+        readonly int dModel, numHeads, dHead;
+        // Linear projections (combined per-head weights simplified as [D,D] here)
+        readonly float[][] Wq, Wk, Wv, Wo;
+        readonly Random rnd;
+
+        /// <summary>
+        /// Initializes MHA with random Q/K/V/O projection matrices.
+        /// </summary>
+        public MultiHeadSelfAttention(int dModel, int numHeads, Random rnd)
+        {
+            this.dModel = dModel; this.numHeads = numHeads; this.dHead = dModel / numHeads; this.rnd = rnd;
+
+            Wq = Rand(dModel, dModel, rnd);
+            Wk = Rand(dModel, dModel, rnd);
+            Wv = Rand(dModel, dModel, rnd);
+            Wo = Rand(dModel, dModel, rnd);
+        }
+
+        /// <summary>
+        /// Full multi-head causal self-attention over a sequence.
+        /// </summary>
+        /// <param name="x">Input sequence [T][D].</param>
+        /// <returns>Output sequence [T][D].</returns>
+        public float[][] Forward(float[][] x)
+        {
+            int T = x.Length, D = dModel;
+
+            // Linear projections: Q = XWq, K = XWk, V = XWv
+            var Q = MatMul(x, Wq);
+            var K = MatMul(x, Wk);
+            var V = MatMul(x, Wv);
+
+            // Split into heads: [H][T][Dh]
+            var qh = SplitHeads(Q, numHeads);
+            var kh = SplitHeads(K, numHeads);
+            var vh = SplitHeads(V, numHeads);
+
+            // Scaled dot-product attention per head (with causal mask)
+            var contexts = new float[numHeads][][];
+            for (int h = 0; h < numHeads; h++)
+                contexts[h] = Attention(qh[h], kh[h], vh[h], causal: true);
+
+            // Concat heads back: [T, D]
+            var concat = ConcatHeads(contexts);
+
+            // Final output projection Wo
+            var outp = MatMul(concat, Wo);
+            return outp;
+        }
+
+        /// <summary>
+        /// Computes attention context given Q, K, V for a single head. Applies optional causal mask.
+        /// </summary>
+        static float[][] Attention(float[][] Q, float[][] K, float[][] V, bool causal)
+        {
+            int T = Q.Length; int Dh = Q[0].Length;
+
+            // Attention scores = (QK^T)/sqrt(Dh)
+            var scores = new float[T][];
+            float scale = 1.0f / (float)Math.Sqrt(Dh);
+            for (int i = 0; i < T; i++)
+            {
+                scores[i] = new float[T];
+                for (int j = 0; j < T; j++)
+                {
+                    float dot = 0f;
+                    for (int k = 0; k < Dh; k++) dot += Q[i][k] * K[j][k];
+                    scores[i][j] = dot * scale;
+                }
+            }
+
+            // Causal mask: prevent attending to future tokens (j > i)
+            if (causal)
+            {
+                for (int i = 0; i < T; i++)
+                    for (int j = i + 1; j < T; j++)
+                        scores[i][j] = float.NegativeInfinity;
+            }
+
+            // Softmax over keys for each query position
+            var probs = new float[T][];
+            for (int i = 0; i < T; i++) probs[i] = Softmax1D(scores[i]);
+
+            // Compute context = P * V  (weighted sum of values)
+            var context = new float[T][];
+            for (int i = 0; i < T; i++)
+            {
+                context[i] = new float[Dh];
+                for (int j = 0; j < T; j++)
+                    for (int k = 0; k < Dh; k++)
+                        context[i][k] += probs[i][j] * V[j][k];
+            }
+            return context;
+        }
+
+        /// <summary>
+        /// Row-wise softmax for a single attention score row.
+        /// </summary>
+        static float[] Softmax1D(float[] row)
+        {
+            float max = row.Max();
+            double sum = 0; var exps = new double[row.Length];
+            for (int i = 0; i < row.Length; i++) { exps[i] = Math.Exp(row[i] - max); sum += exps[i]; }
+            var outp = new float[row.Length];
+            for (int i = 0; i < row.Length; i++) outp[i] = (float)(exps[i] / sum);
+            return outp;
+        }
+
+        /// <summary>
+        /// Matrix multiply A[R,K] * B[K,C] = M[R,C].
+        /// </summary>
+        static float[][] MatMul(float[][] A, float[][] B)
+        {
+            int R = A.Length; int K = A[0].Length; int C = B[0].Length;
+            var M = new float[R][];
+            for (int r = 0; r < R; r++)
+            {
+                M[r] = new float[C];
+                for (int c = 0; c < C; c++)
+                {
+                    float s = 0f;
+                    for (int k = 0; k < K; k++) s += A[r][k] * B[k][c];
+                    M[r][c] = s;
+                }
+            }
+            return M;
+        }
+
+        /// <summary>
+        /// Splits [T][D] into heads [H][T][Dh].
+        /// </summary>
+        static float[][][] SplitHeads(float[][] X, int heads)
+        {
+            int T = X.Length; int D = X[0].Length; int Dh = D / heads;
+            var outp = new float[heads][][];
+            for (int h = 0; h < heads; h++)
+            {
+                outp[h] = new float[T][];
+                for (int t = 0; t < T; t++)
+                {
+                    outp[h][t] = new float[Dh];
+                    Array.Copy(X[t], h * Dh, outp[h][t], 0, Dh);
+                }
+            }
+            return outp;
+        }
+
+        /// <summary>
+        /// Concatenates heads [H][T][Dh] back to [T][D].
+        /// </summary>
+        static float[][] ConcatHeads(float[][][] heads)
+        {
+            int H = heads.Length; int T = heads[0].Length; int Dh = heads[0][0].Length;
+            var outp = new float[T][];
+            for (int t = 0; t < T; t++)
+            {
+                outp[t] = new float[H * Dh];
+                for (int h = 0; h < H; h++)
+                    Array.Copy(heads[h][t], 0, outp[t], h * Dh, Dh);
+            }
+            return outp;
+        }
+
+        /// <summary>
+        /// Random matrix initializer (uniform in [-scale, +scale]).
+        /// </summary>
+        static float[][] Rand(int r, int c, Random rnd, float scale = 0.02f)
+        {
+            var m = new float[r][];
+            for (int i = 0; i < r; i++)
+            {
+                m[i] = new float[c];
+                for (int j = 0; j < c; j++) m[i][j] = (float)(rnd.NextDouble() * 2 - 1) * scale;
+            }
+            return m;
+        }
+    }
+
+    // -----------------------------
+    // Position-wise Feed-Forward NN
+    // -----------------------------
+    class FeedForward
+    {
+        readonly int dModel, hidden;
+        readonly float[][] W1, W2; // [D, H], [H, D]
+        readonly float[] b1, b2;
+
+        /// <summary>
+        /// Initializes a 2-layer position-wise FFN with GELU nonlinearity.
+        /// </summary>
+        public FeedForward(int dModel, int hidden, Random rnd)
+        {
+            this.dModel = dModel; this.hidden = hidden;
+            W1 = Rand(dModel, hidden, rnd);
+            W2 = Rand(hidden, dModel, rnd);
+            b1 = new float[hidden];
+            b2 = new float[dModel];
+        }
+
+        /// <summary>
+        /// Applies the FFN independently at each time step: GELU(xW1+b1)W2+b2.
+        /// </summary>
+        /// <param name="x">Input sequence [T][D].</param>
+        /// <returns>Output sequence [T][D].</returns>
+        public float[][] Forward(float[][] x)
+        {
+            int T = x.Length;
+            var y = new float[T][];
+            for (int t = 0; t < T; t++)
+            {
+                // y1 = GELU(xW1 + b1)  shape [H]
+                var y1 = new float[hidden];
+                for (int h = 0; h < hidden; h++)
+                {
+                    float s = b1[h];
+                    for (int i = 0; i < dModel; i++) s += x[t][i] * W1[i][h];
+                    y1[h] = Gelu(s);
+                }
+                // y2 = y1 W2 + b2      shape [D]
+                y[t] = new float[dModel];
+                for (int i = 0; i < dModel; i++)
+                {
+                    float s = b2[i];
+                    for (int h = 0; h < hidden; h++) s += y1[h] * W2[h][i];
+                    y[t][i] = s;
+                }
+            }
+            return y;
+        }
+
+        /// <summary>
+        /// Gaussian Error Linear Unit (GELU) activation approximation.
+        /// </summary>
+        static float Gelu(float x)
+        {
+            // Approx: 0.5 * x * (1 + tanh(√(2/π)*(x + 0.044715x^3)))
+            double c = Math.Sqrt(2.0 / Math.PI);
+            double v = x * (1 + Math.Tanh(c * (x + 0.044715 * Math.Pow(x, 3))));
+            return (float)(0.5 * v);
+        }
+
+        /// <summary>
+        /// Random matrix initializer (uniform in [-scale, +scale]).
+        /// </summary>
+        static float[][] Rand(int r, int c, Random rnd, float scale = 0.02f)
+        {
+            var m = new float[r][];
+            for (int i = 0; i < r; i++)
+            {
+                m[i] = new float[c];
+                for (int j = 0; j < c; j++) m[i][j] = (float)(rnd.NextDouble() * 2 - 1) * scale;
+            }
+            return m;
+        }
+    }
+}
